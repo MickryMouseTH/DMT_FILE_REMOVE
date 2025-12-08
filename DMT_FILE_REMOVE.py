@@ -23,10 +23,10 @@ default_config = {
         {
             "Remove_Directory": "",
             "Remove_Time": 0,
-            "AllowDeleteEnable": "false",
+            "AllowDeleteEnable": 0,
             "AllowDeleteFileName": "",
             "AllowDeleteFileType": "",
-            "DeleteEnable": "false",
+            "DeleteEnable": 0,
             "DeleteFileName": "",
             "DeleteFileType": "",
             "Delete_Time": 0
@@ -34,21 +34,21 @@ default_config = {
         {
             "Remove_Directory": "",
             "Remove_Time": 0,
-            "AllowDeleteEnable": "false",
+            "AllowDeleteEnable": 0,
             "AllowDeleteFileName": "",
             "AllowDeleteFileType": "",
-            "DeleteEnable": "false",
+            "DeleteEnable": 0,
             "DeleteFileName": "",
             "DeleteFileType": "",
             "Delete_Time": 0
         }
     ],
-    "Exclude_Directories": [
+    "Exclude_Directories": [    
         ""
     ],
-    "SkipFolder": "false",
+    "SkipFolder": 0,
     "RunType": "MONTH,WEEK,DAY,HOUR,MINUTE",
-    "RunTime": "00:00:00",
+    "RunTime": 5,
     "Log_Console": 1,
     "log_Level": "DEBUG",
     "log_Backup": 90,
@@ -81,7 +81,7 @@ def process_file(file_path, directory, old_threshold, delete_old_threshold, excl
     logger.debug(f"Filename: {filename}")
 
     # เงื่อนไขที่ 1: Specific deletion (ไม่เช็ควันเวลา)
-    if str(directory.get("AllowDeleteEnable", "false")).lower() == "true":
+    if directory.get("AllowDeleteEnable", 0) == 1:
         logger.debug("Checking AllowDelete condition")
         if directory.get("AllowDeleteFileName", "") in filename and filename.endswith(directory.get("AllowDeleteFileType", "")):
             try:
@@ -92,7 +92,7 @@ def process_file(file_path, directory, old_threshold, delete_old_threshold, excl
                 logger.error(f"Error deleting specific file (allow delete): {file_path} - {e}")
 
     # เงื่อนไขที่ 2: Specific old file deletion (เช็ควันเวลา)
-    if not file_deleted and str(directory.get("DeleteEnable", "false")).lower() == "true":
+    if not file_deleted and directory.get("DeleteEnable", 0) == 1:
         logger.debug("Checking DeleteEnable condition")
         if directory.get("DeleteFileName", "") in filename and filename.endswith(directory.get("DeleteFileType", "")):
             if mod_time < delete_old_threshold:
@@ -123,7 +123,7 @@ def process_directory(path, directory, old_threshold, delete_old_threshold, fold
     try:
         folder_creation = datetime.fromtimestamp(os.path.getctime(path))
         logger.debug(f"Folder creation time for {path}: {folder_creation}")
-        if str(config.get("SkipFolder", "false")).lower() == "true" and folder_creation > folder_skip_threshold:
+        if str(config.get("SkipFolder", 0)).lower() == 1 and folder_creation > folder_skip_threshold:
             skip_folder = True
             logger.debug(f"Skipping generic deletion in folder (not old enough): {path} (Creation: {folder_creation}, Threshold: {folder_skip_threshold})")
     except Exception as e:
@@ -218,7 +218,7 @@ def monthly_task():
 
 if __name__ == "__main__":
     try:
-        RunTime = config.get('RunTime', '00:00:00')
+        RunTime = config.get('RunTime', 5)
         RunType = config.get('RunType', 'MINUTE').upper()
         logger.debug(f"Scheduling config: RunTime={RunTime}, RunType={RunType}")
     except Exception as e:
