@@ -9,14 +9,8 @@ import os
 
 # ----------------------- Configuration Values -----------------------
 Program_Name = "File_Remove"        # Program name for identification and logging.
-Program_Version = "3.0"            # Program version used for file naming and logging.
+Program_Version = "3.1"            # Program version used for file naming and logging.
 # ---------------------------------------------------------------------
-
-# Determine the directory of the script or executable.
-if getattr(sys, 'frozen', False):
-    script_dir = os.path.dirname(sys.executable)
-else:
-    script_dir = os.path.dirname(os.path.abspath(__file__))
 
 default_config = {
     "Directory": [  # รายการโฟลเดอร์ในการลบไฟล์
@@ -55,8 +49,8 @@ default_config = {
     "Log_Size": "10 MB"
 }
 
-config = Load_Config(default_config, Program_Name, script_dir)
-logger = Loguru_Logging(config, Program_Name, Program_Version, script_dir)
+config = Load_Config(default_config, Program_Name)
+logger = Loguru_Logging(config, Program_Name, Program_Version)
 
 EXTRA_PROCESS_STATUS = []
 
@@ -72,7 +66,7 @@ def process_file(file_path, directory, old_threshold, delete_old_threshold, excl
 
     file_deleted = False
     try:
-        mod_time = datetime.fromtimestamp(os.path.getmtime(file_path))
+        mod_time = datetime.fromtimestamp(os.path.getctime(file_path))
         logger.debug(f"File modification time for {file_path}: {mod_time}")
     except Exception as e:
         logger.error(f"Error getting modification time for {file_path}: {e}")
