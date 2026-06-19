@@ -25,8 +25,6 @@ logger = Loguru_Logging(config, Program_Name, Program_Version)
 
 ----------------------------------------------------------------------------------------------------------------------------------------
 '''
-global script_dir
-
 if getattr(sys, 'frozen', False):
     # When packaged into a single executable (e.g., PyInstaller), place files
     # next to the executable to keep configuration and logs with the binary.
@@ -57,14 +55,32 @@ def Load_Config(default_config, Program_Name):
     # Create config file with default values if it does not exist.
     if not os.path.exists(config_path):
         # Persist defaults so operators can edit them later.
-        default_config = default_config 
-        with open(config_path, 'w') as new_config_file:
-            json.dump(default_config, new_config_file, indent=4)
+        with open(config_path, 'w', encoding='utf-8') as new_config_file:
+            json.dump(default_config, new_config_file, indent=4, ensure_ascii=False)
+        return dict(default_config)
 
-    # Load configuration
-    with open(config_path, 'r') as config_file:
-        config = json.load(config_file)
-    
+    # Load configuration; fall back to defaults if the file is corrupt.
+    try:
+        with open(config_path, 'r', encoding='utf-8') as config_file:
+            config = json.load(config_file)
+    except (json.JSONDecodeError, OSError) as e:
+        print(f"[Load_Config] Failed to read {config_path}: {e}. Using default configuration.")
+        return dict(default_config)
+
+    # Backfill any top-level keys missing from an older/partial config file so
+    # the rest of the program never hits a KeyError on new settings.
+    updated = False
+    for key, value in default_config.items():
+        if key not in config:
+            config[key] = value
+            updated = True
+    if updated:
+        try:
+            with open(config_path, 'w', encoding='utf-8') as config_file:
+                json.dump(config, config_file, indent=4, ensure_ascii=False)
+        except OSError as e:
+            print(f"[Load_Config] Could not write back merged config to {config_path}: {e}")
+
     return config
 
 # ----------------------- Loguru Logging Setup -----------------------

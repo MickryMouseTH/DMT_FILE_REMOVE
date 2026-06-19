@@ -1,32 +1,19 @@
 from concurrent.futures import ThreadPoolExecutor
 from LogLibrary import Loguru_Logging, Load_Config
-from datetime import datetime,timedelta
-import multiprocessing
-import schedule
+from datetime import datetime, timedelta
 import time
-import sys
 import os
 
 # ----------------------- Configuration Values -----------------------
 Program_Name = "File_Remove"        # Program name for identification and logging.
-Program_Version = "3.1"            # Program version used for file naming and logging.
+Program_Version = "3.2.1"           # Program version used for file naming and logging.
 # ---------------------------------------------------------------------
 
 default_config = {
     "Directory": [  # รายการโฟลเดอร์ในการลบไฟล์
         {
             "Remove_Directory": "",
-            "Remove_Time": 0,
-            "AllowDeleteEnable": 0,
-            "AllowDeleteFileName": "",
-            "AllowDeleteFileType": "",
-            "DeleteEnable": 0,
-            "DeleteFileName": "",
-            "DeleteFileType": "",
-            "Delete_Time": 0
-        },
-        {
-            "Remove_Directory": "",
+            "RemoveEnable": 0,
             "Remove_Time": 0,
             "AllowDeleteEnable": 0,
             "AllowDeleteFileName": "",
@@ -37,12 +24,17 @@ default_config = {
             "Delete_Time": 0
         }
     ],
-    "Exclude_Directories": [    
+    "Exclude_Directories": [
         ""
     ],
     "SkipFolder": 0,
-    "RunType": "MONTH,WEEK,DAY,HOUR,MINUTE",
-    "RunTime": 5,
+    # Cron format: "minute hour day-of-month month day-of-week"
+    #   ตัวอย่าง:
+    #     "0 0 * * *"      => ทุกวัน เวลา 00:00
+    #     "*/15 * * * *"   => ทุก ๆ 15 นาที
+    #     "30 2 * * 1"     => ทุกวันจันทร์ เวลา 02:30
+    #     "0 3 1 * *"      => วันที่ 1 ของทุกเดือน เวลา 03:00
+    "Schedule": "0 0 * * *",
     "Log_Console": 1,
     "log_Level": "DEBUG",
     "log_Backup": 90,
@@ -52,195 +44,277 @@ default_config = {
 config = Load_Config(default_config, Program_Name)
 logger = Loguru_Logging(config, Program_Name, Program_Version)
 
-EXTRA_PROCESS_STATUS = []
+# Cache the worker count once at import time (file deletion is I/O bound).
+CPU_COUNT = os.cpu_count() or 1
+MAX_WORKERS = min(CPU_COUNT * 2, 32)
+
+
+# ------------------------------------------------------------------------------
+# Helper functions
+# ------------------------------------------------------------------------------
+def _is_excluded(path, exclude_dirs):
+    """Return True if `path` falls under any configured excluded directory."""
+    return any(ex_dir and ex_dir in path for ex_dir in exclude_dirs)
+
+
+def _matches(filename, name_part, file_type):
+    """Match a filename against an optional substring and/or extension.
+
+    At least one criterion (name_part or file_type) must be non-empty so that a
+    blank configuration never matches every file (which would delete everything).
+    """
+    has_criteria = bool(name_part) or bool(file_type)
+    if not has_criteria:
+        return False
+    name_ok = (not name_part) or (name_part in filename)
+    type_ok = (not file_type) or filename.endswith(file_type)
+    return name_ok and type_ok
+
 
 # ------------------------------------------------------------------------------
 # ฟังก์ชันสำหรับประมวลผลไฟล์ภายในโฟลเดอร์ พร้อมการ log ที่เหมาะสม
 # ------------------------------------------------------------------------------
-def process_file(file_path, directory, old_threshold, delete_old_threshold, exclude_dirs, skip_folder):
+def process_file(file_path, directory, old_threshold, delete_old_threshold, exclude_dirs, skip_folder, generic_enabled):
     logger.debug(f"Starting processing file: {file_path}")
     # ข้ามไฟล์ที่อยู่ในโฟลเดอร์ exclude_dirs
-    if any(ex_dir and ex_dir in file_path for ex_dir in exclude_dirs):
+    if _is_excluded(file_path, exclude_dirs):
         logger.debug(f"Skipping file in excluded folder: {file_path}")
         return
 
-    file_deleted = False
     try:
-        mod_time = datetime.fromtimestamp(os.path.getctime(file_path))
-        logger.debug(f"File modification time for {file_path}: {mod_time}")
-    except Exception as e:
-        logger.error(f"Error getting modification time for {file_path}: {e}")
+        file_time = datetime.fromtimestamp(os.path.getctime(file_path))
+        logger.debug(f"File creation time for {file_path}: {file_time}")
+    except OSError as e:
+        logger.error(f"Error getting creation time for {file_path}: {e}")
         return
+
     filename = os.path.basename(file_path)
-    logger.debug(f"Filename: {filename}")
 
     # เงื่อนไขที่ 1: Specific deletion (ไม่เช็ควันเวลา)
     if directory.get("AllowDeleteEnable", 0) == 1:
-        logger.debug("Checking AllowDelete condition")
-        if directory.get("AllowDeleteFileName", "") in filename and filename.endswith(directory.get("AllowDeleteFileType", "")):
+        if _matches(filename, directory.get("AllowDeleteFileName", ""), directory.get("AllowDeleteFileType", "")):
             try:
                 os.remove(file_path)
                 logger.debug(f"Deleted specific file (allow delete): {file_path}")
-                file_deleted = True
-            except Exception as e:
+                return
+            except OSError as e:
                 logger.error(f"Error deleting specific file (allow delete): {file_path} - {e}")
+                return
 
     # เงื่อนไขที่ 2: Specific old file deletion (เช็ควันเวลา)
-    if not file_deleted and directory.get("DeleteEnable", 0) == 1:
-        logger.debug("Checking DeleteEnable condition")
-        if directory.get("DeleteFileName", "") in filename and filename.endswith(directory.get("DeleteFileType", "")):
-            if mod_time < delete_old_threshold:
+    if directory.get("DeleteEnable", 0) == 1:
+        if _matches(filename, directory.get("DeleteFileName", ""), directory.get("DeleteFileType", "")):
+            if file_time < delete_old_threshold:
                 try:
                     os.remove(file_path)
                     logger.debug(f"Deleted specific old file: {file_path}")
-                    file_deleted = True
-                except Exception as e:
+                    return
+                except OSError as e:
                     logger.error(f"Error deleting specific old file: {file_path} - {e}")
+                    return
             else:
                 logger.debug(f"File {file_path} does not exceed delete threshold ({delete_old_threshold})")
 
-    # เงื่อนไขที่ 3: Generic deletion (เฉพาะเมื่อไม่ถูก skip โฟลเดอร์)
-    if not file_deleted and (not skip_folder):
-        logger.debug("Checking generic deletion condition")
-        if mod_time < old_threshold:
+    # เงื่อนไขที่ 3: Generic deletion (เฉพาะเมื่อเปิด RemoveEnable และไม่ถูก skip โฟลเดอร์)
+    if generic_enabled and not skip_folder:
+        if file_time < old_threshold:
             try:
                 os.remove(file_path)
                 logger.debug(f"Deleted old file: {file_path}")
-            except Exception as e:
+            except OSError as e:
                 logger.error(f"Error deleting old file: {file_path} - {e}")
         else:
             logger.debug(f"File {file_path} is not older than old_threshold ({old_threshold})")
 
-def process_directory(path, directory, old_threshold, delete_old_threshold, folder_skip_threshold, exclude_dirs):
-    logger.debug(f"Entering processing path: {path} with thresholds old: {old_threshold}, delete_old: {delete_old_threshold}, folder_skip: {folder_skip_threshold}")
-    skip_folder = False
-    try:
-        folder_creation = datetime.fromtimestamp(os.path.getctime(path))
-        logger.debug(f"Folder creation time for {path}: {folder_creation}")
-        if str(config.get("SkipFolder", 0)).lower() == 1 and folder_creation > folder_skip_threshold:
-            skip_folder = True
-            logger.debug(f"Skipping generic deletion in folder (not old enough): {path} (Creation: {folder_creation}, Threshold: {folder_skip_threshold})")
-    except Exception as e:
-        logger.error(f"Error checking folder creation time for {path}: {e}")
-
-    entries = []
-    try:
-        with os.scandir(path) as it:
-            for entry in it:
-                entries.append(entry)
-        logger.debug(f"Scanned {len(entries)} entries in directory: {path}")
-    except Exception as e:
-        logger.error(f"Error scanning directory {path}: {e}")
-
-    # ประมวลผลไฟล์ในโฟลเดอร์
-    for entry in entries:
-        try:
-            if entry.is_file(follow_symlinks=False):
-                logger.debug(f"Processing file: {entry.path}")
-                process_file(entry.path, directory, old_threshold, delete_old_threshold, exclude_dirs, skip_folder)
-        except Exception as e:
-            logger.error(f"Error processing file in {path}: {e}")
-
-    # รวบรวม subfolder ที่ต้องประมวลผล (ยกเว้นโฟลเดอร์ที่อยู่ใน exclude_dirs)
-    subdirectories = []
-    for entry in entries:
-        try:
-            if entry.is_dir(follow_symlinks=False):
-                if entry.path in exclude_dirs:
-                    logger.debug(f"Skipping excluded folder: {entry.path}")
-                    continue
-                subdirectories.append(entry)
-        except Exception as e:
-            logger.error(f"Error retrieving subdirectory in {path}: {e}")
-
-    # หากพบ subdirectory ให้ใช้ ThreadPoolExecutor เพื่อประมวลผลแบบขนาน
-    if subdirectories:
-        cpu_cores = multiprocessing.cpu_count()
-        logger.debug(f"Found {len(subdirectories)} subdirectories in {path}. Using {cpu_cores} threads for parallel processing.")
-        with ThreadPoolExecutor(max_workers=cpu_cores) as executor:
-            futures = []
-            for subdir in subdirectories:
-                logger.debug(f"Submitting subdirectory {subdir.path} for processing")
-                futures.append(executor.submit(process_directory, subdir.path, directory, old_threshold, delete_old_threshold, folder_skip_threshold, exclude_dirs))
-            for future in futures:
-                future.result()
-        # ลบ subdirectory ที่ว่างเปล่า (ถ้ามี)
-        for subdir in subdirectories:
-            try:
-                if not os.listdir(subdir.path):
-                    os.rmdir(subdir.path)
-                    logger.info(f"Deleted empty subfolder: {subdir.path}")
-                else:
-                    logger.debug(f"Subfolder {subdir.path} is not empty, skipping deletion")
-            except Exception as e:
-                logger.error(f"Error deleting empty subfolder: {subdir.path} - {e}")
-    logger.debug(f"Completed processing path: {path}")
 
 def delete_old_files(directory):
-    logger.info(f"Start processing directory: {directory['Remove_Directory']} with Remove_Time: {directory['Remove_Time']} days")
+    """Walk a configured directory tree and remove files/empty folders per policy."""
+    root = directory.get("Remove_Directory", "")
+    if not root or not os.path.isdir(root):
+        logger.warning(f"Skipping invalid or missing directory: {root!r}")
+        return
+
+    logger.info(f"Start processing directory: {root} with Remove_Time: {directory.get('Remove_Time', 0)} days")
     try:
         now = datetime.now()
-        old_threshold = now - timedelta(days=int(directory['Remove_Time']))
-        delete_old_threshold = now - timedelta(days=int(directory['Delete_Time']))
-        folder_skip_threshold = now - timedelta(days=int(directory['Remove_Time']) + 1)
-        logger.debug(f"Calculated thresholds => old_threshold: {old_threshold}, delete_old_threshold: {delete_old_threshold}, folder_skip_threshold: {folder_skip_threshold}")
-        exclude_dirs = config.get("Exclude_Directories", [])
-        process_directory(directory['Remove_Directory'], directory, old_threshold, delete_old_threshold, folder_skip_threshold, exclude_dirs)
-        logger.info(f"Completed processing directory: {directory['Remove_Directory']}")
-    except Exception as e:
-        logger.error(f"General error in delete_old_files: {e}")
+        remove_time = int(directory.get("Remove_Time", 0))
+        old_threshold = now - timedelta(days=remove_time)
+        delete_old_threshold = now - timedelta(days=int(directory.get("Delete_Time", 0)))
+        folder_skip_threshold = now - timedelta(days=remove_time + 1)
+    except (ValueError, TypeError) as e:
+        logger.error(f"Invalid time configuration for {root}: {e}")
+        return
 
-def Keep_Alive():
-    logger.debug('Keep Alive')
+    # Generic (age-based) deletion runs only when explicitly enabled AND a sane
+    # positive age is set. This guards against Remove_Time<=0 wiping every file.
+    generic_enabled = int(directory.get("RemoveEnable", 0)) == 1 and remove_time > 0
+    if int(directory.get("RemoveEnable", 0)) == 1 and remove_time <= 0:
+        logger.warning(f"Generic deletion disabled for {root}: RemoveEnable=1 but Remove_Time={remove_time} (must be > 0).")
+
+    logger.debug(f"Thresholds => old: {old_threshold}, delete_old: {delete_old_threshold}, folder_skip: {folder_skip_threshold}, generic_enabled: {generic_enabled}")
+    exclude_dirs = config.get("Exclude_Directories", [])
+    skip_folder_enabled = int(config.get("SkipFolder", 0)) == 1
+
+    # ---- Pass 1: collect every file together with its folder's skip flag ----
+    tasks = []  # list of (file_path, skip_folder)
+    for dirpath, dirnames, filenames in os.walk(root):
+        # Prune excluded subfolders in-place so os.walk never descends into them.
+        dirnames[:] = [d for d in dirnames if not _is_excluded(os.path.join(dirpath, d), exclude_dirs)]
+        if _is_excluded(dirpath, exclude_dirs):
+            continue
+
+        skip_folder = False
+        if generic_enabled and skip_folder_enabled and dirpath != root:
+            try:
+                folder_creation = datetime.fromtimestamp(os.path.getctime(dirpath))
+                skip_folder = folder_creation > folder_skip_threshold
+                if skip_folder:
+                    logger.debug(f"Skipping generic deletion in folder (not old enough): {dirpath}")
+            except OSError as e:
+                logger.error(f"Error checking folder creation time for {dirpath}: {e}")
+
+        for name in filenames:
+            tasks.append((os.path.join(dirpath, name), skip_folder))
+
+    # ---- Process all files in a single bounded thread pool (I/O bound) ----
+    if tasks:
+        logger.debug(f"Processing {len(tasks)} files in {root} using {MAX_WORKERS} threads.")
+        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+            futures = [
+                executor.submit(
+                    process_file, fp, directory, old_threshold,
+                    delete_old_threshold, exclude_dirs, skip, generic_enabled
+                )
+                for fp, skip in tasks
+            ]
+            for future in futures:
+                try:
+                    future.result()
+                except Exception as e:
+                    logger.error(f"Unhandled error processing a file in {root}: {e}")
+
+    # ---- Pass 2: remove now-empty folders, bottom-up ----
+    for dirpath, dirnames, filenames in os.walk(root, topdown=False):
+        if dirpath == root or _is_excluded(dirpath, exclude_dirs):
+            continue
+        try:
+            if not os.listdir(dirpath):
+                os.rmdir(dirpath)
+                logger.info(f"Deleted empty subfolder: {dirpath}")
+        except OSError as e:
+            logger.error(f"Error deleting empty subfolder: {dirpath} - {e}")
+
+    logger.info(f"Completed processing directory: {root}")
+
 
 def main():
     logger.info("Starting main deletion process for configured directories")
-    # Cache the CPU count to avoid repeated calls.
-    CPU_COUNT = os.cpu_count() or 1
-    MAX_WORKERS_IO = min(CPU_COUNT * 2, 32)
-    logger.debug(f"CPU_COUNT = {CPU_COUNT}, MAX_WORKERS_IO = {MAX_WORKERS_IO}")
-    with ThreadPoolExecutor(max_workers=MAX_WORKERS_IO) as executor:
-        executor.map(delete_old_files, config['Directory'])
+    # Process each top-level directory sequentially; parallelism happens at the
+    # file level inside delete_old_files (avoids nested thread-pool explosion).
+    for directory in config.get("Directory", []):
+        try:
+            delete_old_files(directory)
+        except Exception as e:
+            logger.error(f"General error in delete_old_files: {e}")
     logger.info("Main deletion process completed")
 
-def monthly_task():
-    current_time = datetime.now()
-    logger.debug(f"Monthly task check at {current_time}")
-    if current_time.day == config.get("Day", 1) and current_time.strftime("%H:%M") == config.get("RunTime", "00:00"):
-        logger.info("Monthly schedule matched. Executing main task...")
-        main()
+
+# ------------------------------------------------------------------------------
+# Lightweight cron scheduler (no external dependency)
+# Cron format: "minute hour day-of-month month day-of-week"
+# Each field supports: *, value, a-b range, */step, a-b/step and comma lists.
+# ------------------------------------------------------------------------------
+def _parse_cron_field(field, min_val, max_val):
+    """Expand one cron field into the set of integers it matches."""
+    values = set()
+    for part in field.split(","):
+        part = part.strip()
+        step = 1
+        if "/" in part:
+            rng, step_str = part.split("/", 1)
+            step = int(step_str)
+        else:
+            rng = part
+        if rng == "*":
+            start, end = min_val, max_val
+        elif "-" in rng:
+            start_str, end_str = rng.split("-", 1)
+            start, end = int(start_str), int(end_str)
+        else:
+            start = end = int(rng)
+        if step <= 0:
+            raise ValueError(f"Cron step must be positive, got: {part!r}")
+        for value in range(start, end + 1, step):
+            if min_val <= value <= max_val:
+                values.add(value)
+    if not values:
+        raise ValueError(f"Cron field {field!r} produced no valid value in range {min_val}-{max_val}")
+    return values
+
+
+def validate_cron(expr):
+    """Parse every field of a cron expression so malformed values fail fast.
+
+    cron_match() short-circuits on the first non-matching field, so it cannot be
+    relied on to validate the whole expression. This checks all five fields.
+    """
+    fields = expr.split()
+    if len(fields) != 5:
+        raise ValueError(f"Cron expression must have 5 fields, got: {expr!r}")
+    bounds = ((0, 59), (0, 23), (1, 31), (1, 12), (0, 7))
+    for field, (lo, hi) in zip(fields, bounds):
+        _parse_cron_field(field, lo, hi)
+
+
+def cron_match(expr, dt):
+    """Return True if datetime `dt` (minute precision) matches the cron `expr`."""
+    fields = expr.split()
+    if len(fields) != 5:
+        raise ValueError(f"Cron expression must have 5 fields, got: {expr!r}")
+    minute_f, hour_f, dom_f, month_f, dow_f = fields
+
+    if dt.minute not in _parse_cron_field(minute_f, 0, 59):
+        return False
+    if dt.hour not in _parse_cron_field(hour_f, 0, 23):
+        return False
+    if dt.month not in _parse_cron_field(month_f, 1, 12):
+        return False
+
+    # Day-of-week: cron uses 0 or 7 = Sunday, 1 = Monday ... 6 = Saturday.
+    dows = {0 if d == 7 else d for d in _parse_cron_field(dow_f, 0, 7)}
+    current_dow = dt.isoweekday() % 7  # Sun -> 0, Mon -> 1, ... Sat -> 6
+    dom_ok = dt.day in _parse_cron_field(dom_f, 1, 31)
+    dow_ok = current_dow in dows
+
+    # Standard cron rule: if both day fields are restricted, either may match.
+    if dom_f != "*" and dow_f != "*":
+        return dom_ok or dow_ok
+    return dom_ok and dow_ok
+
 
 if __name__ == "__main__":
+    schedule_expr = str(config.get("Schedule", "0 0 * * *")).strip()
     try:
-        RunTime = config.get('RunTime', 5)
-        RunType = config.get('RunType', 'MINUTE').upper()
-        logger.debug(f"Scheduling config: RunTime={RunTime}, RunType={RunType}")
-    except Exception as e:
-        logger.error(f'Error loading scheduling config: {e}')
+        validate_cron(schedule_expr)  # parse every field up-front
+        logger.info(f"Scheduler started with cron expression: {schedule_expr!r}")
+    except ValueError as e:
+        logger.error(f"Invalid Schedule expression {schedule_expr!r}: {e}. Falling back to '0 0 * * *'.")
+        schedule_expr = "0 0 * * *"
 
-    logger.info("Setting up schedule based on RunType configuration")
-    if RunType == 'DAY':
-        logger.info(f'Start Remove Every Day at Run time : {RunTime}')
-        schedule.every().day.at(RunTime).do(main)
-    elif RunType == 'HOUR':
-        logger.info(f'Start Remove Every {int(RunTime)} Hour(s)')
-        schedule.every(int(RunTime)).hours.do(main)
-    elif RunType == 'MINUTE':
-        logger.info(f'Start Remove Every {int(RunTime)} Minute(s)')
-        schedule.every(int(RunTime)).minutes.do(main)
-    elif RunType == 'WEEK':
-        logger.info(f'Start Remove Every Week at Day {RunTime} Run Time {RunTime}')
-        schedule.every().week.at(RunTime).do(main)
-    elif RunType == 'MONTH':
-        logger.info(f'Start Remove Every Month at Run Time {RunTime}')
-        schedule.every().minute.do(monthly_task)
-    else:
-        logger.error('Invalid RunType in configuration')
-
-    schedule.every(300).seconds.do(Keep_Alive)
     logger.info("Initial main execution")
     main()
 
+    # Seed with the startup minute so an initial run that coincides with a
+    # scheduled minute is not immediately repeated by the loop below.
+    last_run_minute = datetime.now().replace(second=0, microsecond=0)
     while True:
-        schedule.run_pending()
-        time.sleep(10)
+        now = datetime.now().replace(second=0, microsecond=0)
+        if now != last_run_minute:
+            try:
+                if cron_match(schedule_expr, now):
+                    last_run_minute = now
+                    logger.info(f"Schedule matched at {now:%Y-%m-%d %H:%M}. Executing main task...")
+                    main()
+            except ValueError as e:
+                logger.error(f"Schedule evaluation error: {e}")
+        time.sleep(20)
