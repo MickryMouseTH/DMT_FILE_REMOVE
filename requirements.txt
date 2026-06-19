@@ -1,0 +1,8 @@
+# DMT_FILE_REMOVE dependencies
+# ติดตั้งด้วย: pip install -r requirements.txt
+#
+# หมายเหตุ: ส่วนที่เหลือทั้งหมด (concurrent.futures, datetime, json, os, sys, time)
+# เป็น Python standard library ไม่ต้องติดตั้งเพิ่ม และระบบ cron scheduler
+# เขียนขึ้นเองในโปรแกรม จึงไม่ต้องใช้ไลบรารี schedule/croniter
+
+loguru>=0.7.0
