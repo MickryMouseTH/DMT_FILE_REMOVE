@@ -2,7 +2,7 @@
 
 โปรแกรมลบไฟล์อัตโนมัติตามอายุไฟล์และเงื่อนไขที่กำหนด ทำงานเป็น service ตามตารางเวลาแบบ **cron** พร้อมระบบ logging ผ่าน Loguru
 
-- **Version:** 3.2.1
+- **Version:** 3.2.2
 - **ภาษา:** Python 3.8+
 - **ไฟล์หลัก:** `DMT_FILE_REMOVE.py`
 - **ไลบรารีช่วย:** `LogLibrary.py` (จัดการ config + logging)
@@ -21,7 +21,7 @@
 - [Logging](#logging)
 - [สถาปัตยกรรมภายใน](#สถาปัตยกรรมภายใน)
 - [ข้อควรระวัง](#ข้อควรระวัง)
-- [Changelog 3.1 → 3.2.1](#changelog-31--321)
+- [Changelog 3.1 → 3.2.2](#changelog-31--322)
 
 ---
 
@@ -63,6 +63,7 @@ pip install loguru
 | `Directory` | list | `[...]` | รายการโฟลเดอร์เป้าหมายและเงื่อนไขการลบ (ดูตารางถัดไป) |
 | `Exclude_Directories` | list[str] | `[""]` | path ที่ต้องการข้าม (ใช้การจับคู่แบบ substring) |
 | `SkipFolder` | int (0/1) | `0` | ถ้า `1` จะ **ข้ามการลบแบบทั่วไป (เงื่อนไขที่ 3)** ในโฟลเดอร์ย่อยที่เพิ่งสร้างใหม่ |
+| `DryRun` | int (0/1) | `0` | ถ้า `1` จะ **แสดงรายการไฟล์ที่จะลบใน log โดยไม่ลบจริง** (ไว้ทดสอบ config อย่างปลอดภัย) |
 | `Schedule` | str (cron) | `"0 0 * * *"` | ตารางเวลาทำงานรูปแบบ cron 5 ฟิลด์ |
 | `Log_Console` | int (0/1) | `1` | เปิด/ปิด log ออกหน้าจอ |
 | `log_Level` | str | `"DEBUG"` | ระดับ log: `DEBUG`/`INFO`/`WARNING`/`ERROR` |
@@ -183,9 +184,10 @@ python DMT_FILE_REMOVE.py
 
 ## Logging
 
-- ไฟล์ log: `logs/File_Remove_3.2.1.log`
+- ไฟล์ log: `logs/File_Remove_3.2.2.log`
 - หมุนไฟล์เมื่อถึงขนาด `Log_Size`, บีบอัดเป็น `.zip`, เก็บย้อนหลังตาม `log_Backup` วัน
 - รูปแบบ: `time | level | thread.id | function | message`
+- **การลบไฟล์/โฟลเดอร์ทุกครั้งถูกบันทึกที่ระดับ `INFO`** (audit trail) — ตั้ง `log_Level: INFO` ใน production จะเห็นเฉพาะรายการที่ถูกลบจริง ไม่มี DEBUG รายไฟล์ จึงเร็วและอ่านง่าย
 
 ---
 
@@ -195,7 +197,8 @@ python DMT_FILE_REMOVE.py
 |----------|---------|
 | `Load_Config` (LogLibrary) | โหลด/สร้าง config, เติม key ที่ขาด, กันไฟล์ JSON เสีย |
 | `Loguru_Logging` (LogLibrary) | ตั้งค่า sink ของ Loguru |
-| `_is_excluded` | ตรวจว่า path อยู่ใน exclude list หรือไม่ |
+| `_is_excluded` / `_normalize` | ตรวจว่า path อยู่ใน exclude list หรือไม่ (เทียบแบบ path segment ไม่ใช่ substring) |
+| `_delete` | ลบไฟล์จริง หรือรายงานใน DryRun พร้อม log ระดับ INFO |
 | `_matches` | จับคู่ชื่อไฟล์กับ substring/นามสกุล (กันการ match ทุกไฟล์) |
 | `process_file` | ตัดสินใจและลบไฟล์เดี่ยวตาม 3 เงื่อนไข |
 | `delete_old_files` | เดินสำรวจ tree หนึ่งโฟลเดอร์, ลบไฟล์แบบขนาน, ลบโฟลเดอร์ว่าง |
@@ -210,13 +213,13 @@ python DMT_FILE_REMOVE.py
 
 - **โปรแกรมนี้ลบไฟล์จริงและถาวร** — ทดสอบ config บนโฟลเดอร์ทดลองก่อนใช้งานจริงเสมอ
 - การลบแบบทั่วไป (เงื่อนไขที่ 3) จะทำงานเฉพาะเมื่อ `RemoveEnable = 1` **และ** `Remove_Time > 0` เท่านั้น (มี guard กันการลบทั้งหมด)
-- `Exclude_Directories` ใช้การจับคู่แบบ substring — ระวังชื่อ path ที่อาจตรงบางส่วนโดยไม่ตั้งใจ
+- `Exclude_Directories` เทียบแบบ **path segment** (normalize + เทียบทั้งโฟลเดอร์) — `/data/keep` จะไม่ไปโดน `/data/keep2` โดยไม่ตั้งใจ ควรใส่เป็น path เต็มของโฟลเดอร์
 - บน Windows `getctime` คือเวลาสร้างไฟล์ แต่บน Unix อาจเป็น metadata change time
 - หากไฟล์ config มี JSON เสีย โปรแกรมจะ fallback ไปใช้ค่า default แทน (มีแจ้งใน log)
 
 ---
 
-## Changelog 3.1 → 3.2.1
+## Changelog 3.1 → 3.2.2
 
 ### แก้บั๊ก
 - **SkipFolder ใช้งานไม่ได้:** เดิมเปรียบเทียบ `str(...).lower() == 1` (string เทียบ int → เป็นเท็จเสมอ) ทำให้ฟีเจอร์ไม่เคยทำงาน → แก้เป็นการเทียบ integer
@@ -233,3 +236,9 @@ python DMT_FILE_REMOVE.py
 - ลบโค้ดที่ไม่ใช้ (`EXTRA_PROCESS_STATUS`, `Keep_Alive`, `global script_dir`, no-op assignment)
 - จับ exception ให้เจาะจงขึ้น (`OSError`, `ValueError`) แทน `except Exception` กว้าง ๆ
 - ตรวจสอบ path ที่ไม่มีอยู่จริงก่อนประมวลผล พร้อมรองรับ UTF-8 ในไฟล์ config
+
+### 3.2.2
+- **แก้ exclude จับคู่ผิด:** `_is_excluded` เดิมใช้ substring (`ex in path`) ทำให้ `/data/keep` ไปโดน `/data/keep2` → เปลี่ยนเป็นเทียบแบบ path segment (normalize + เทียบทั้งโฟลเดอร์)
+- **เพิ่ม DryRun mode:** `DryRun: 1` แสดงรายการไฟล์ที่จะลบใน log โดยไม่ลบจริง — ทดสอบ config ได้ปลอดภัย
+- **ลบไฟล์ log ที่ระดับ INFO:** บันทึกการลบจริงเป็น audit trail + ตัด DEBUG รายไฟล์ที่ซ้ำซ้อนออก → เร็วขึ้นใน production
+- **รับ Ctrl+C:** ปิดโปรแกรมอย่างนุ่มนวล (log "Shutting down") แทนการโยน traceback

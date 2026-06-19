@@ -6,7 +6,7 @@ import os
 
 # ----------------------- Configuration Values -----------------------
 Program_Name = "File_Remove"        # Program name for identification and logging.
-Program_Version = "3.2.1"           # Program version used for file naming and logging.
+Program_Version = "3.2.2"           # Program version used for file naming and logging.
 # ---------------------------------------------------------------------
 
 default_config = {
@@ -28,6 +28,7 @@ default_config = {
         ""
     ],
     "SkipFolder": 0,
+    "DryRun": 0,   # 1 = แสดงรายการไฟล์ที่ "จะลบ" ใน log โดยไม่ลบจริง (ไว้ทดสอบ config)
     # Cron format: "minute hour day-of-month month day-of-week"
     #   ตัวอย่าง:
     #     "0 0 * * *"      => ทุกวัน เวลา 00:00
@@ -52,9 +53,36 @@ MAX_WORKERS = min(CPU_COUNT * 2, 32)
 # ------------------------------------------------------------------------------
 # Helper functions
 # ------------------------------------------------------------------------------
+def _normalize(path):
+    """Normalize a path for reliable comparison (absolute, OS-cased, no trailing sep)."""
+    return os.path.normcase(os.path.normpath(os.path.abspath(path)))
+
+
 def _is_excluded(path, exclude_dirs):
-    """Return True if `path` falls under any configured excluded directory."""
-    return any(ex_dir and ex_dir in path for ex_dir in exclude_dirs)
+    """Return True if `path` is, or lives under, any excluded directory.
+
+    `exclude_dirs` must already be normalized via `_normalize`. Comparison is by
+    path segment (not substring) so "/data/keep" never matches "/data/keep2".
+    """
+    norm = _normalize(path)
+    for ex in exclude_dirs:
+        if norm == ex or norm.startswith(ex + os.sep):
+            return True
+    return False
+
+
+def _delete(file_path, dry_run, reason):
+    """Delete a file (or, in dry-run, just report it). Returns True if handled."""
+    if dry_run:
+        logger.info(f"[DRY-RUN] Would delete {reason}: {file_path}")
+        return True
+    try:
+        os.remove(file_path)
+        logger.info(f"Deleted {reason}: {file_path}")
+        return True
+    except OSError as e:
+        logger.error(f"Error deleting {reason}: {file_path} - {e}")
+        return False
 
 
 def _matches(filename, name_part, file_type):
@@ -74,16 +102,13 @@ def _matches(filename, name_part, file_type):
 # ------------------------------------------------------------------------------
 # ฟังก์ชันสำหรับประมวลผลไฟล์ภายในโฟลเดอร์ พร้อมการ log ที่เหมาะสม
 # ------------------------------------------------------------------------------
-def process_file(file_path, directory, old_threshold, delete_old_threshold, exclude_dirs, skip_folder, generic_enabled):
-    logger.debug(f"Starting processing file: {file_path}")
+def process_file(file_path, directory, old_threshold, delete_old_threshold, exclude_dirs, skip_folder, generic_enabled, dry_run):
     # ข้ามไฟล์ที่อยู่ในโฟลเดอร์ exclude_dirs
     if _is_excluded(file_path, exclude_dirs):
-        logger.debug(f"Skipping file in excluded folder: {file_path}")
         return
 
     try:
         file_time = datetime.fromtimestamp(os.path.getctime(file_path))
-        logger.debug(f"File creation time for {file_path}: {file_time}")
     except OSError as e:
         logger.error(f"Error getting creation time for {file_path}: {e}")
         return
@@ -91,40 +116,22 @@ def process_file(file_path, directory, old_threshold, delete_old_threshold, excl
     filename = os.path.basename(file_path)
 
     # เงื่อนไขที่ 1: Specific deletion (ไม่เช็ควันเวลา)
-    if directory.get("AllowDeleteEnable", 0) == 1:
-        if _matches(filename, directory.get("AllowDeleteFileName", ""), directory.get("AllowDeleteFileType", "")):
-            try:
-                os.remove(file_path)
-                logger.debug(f"Deleted specific file (allow delete): {file_path}")
-                return
-            except OSError as e:
-                logger.error(f"Error deleting specific file (allow delete): {file_path} - {e}")
-                return
+    if directory.get("AllowDeleteEnable", 0) == 1 and \
+            _matches(filename, directory.get("AllowDeleteFileName", ""), directory.get("AllowDeleteFileType", "")):
+        _delete(file_path, dry_run, "specific file (allow delete)")
+        return
 
     # เงื่อนไขที่ 2: Specific old file deletion (เช็ควันเวลา)
-    if directory.get("DeleteEnable", 0) == 1:
-        if _matches(filename, directory.get("DeleteFileName", ""), directory.get("DeleteFileType", "")):
-            if file_time < delete_old_threshold:
-                try:
-                    os.remove(file_path)
-                    logger.debug(f"Deleted specific old file: {file_path}")
-                    return
-                except OSError as e:
-                    logger.error(f"Error deleting specific old file: {file_path} - {e}")
-                    return
-            else:
-                logger.debug(f"File {file_path} does not exceed delete threshold ({delete_old_threshold})")
+    if directory.get("DeleteEnable", 0) == 1 and \
+            _matches(filename, directory.get("DeleteFileName", ""), directory.get("DeleteFileType", "")):
+        if file_time < delete_old_threshold:
+            _delete(file_path, dry_run, "specific old file")
+            return
+        # ตรงชื่อแต่ยังไม่เก่าพอ -> ตกไปให้เงื่อนไขที่ 3 พิจารณาตามอายุทั่วไป
 
     # เงื่อนไขที่ 3: Generic deletion (เฉพาะเมื่อเปิด RemoveEnable และไม่ถูก skip โฟลเดอร์)
-    if generic_enabled and not skip_folder:
-        if file_time < old_threshold:
-            try:
-                os.remove(file_path)
-                logger.debug(f"Deleted old file: {file_path}")
-            except OSError as e:
-                logger.error(f"Error deleting old file: {file_path} - {e}")
-        else:
-            logger.debug(f"File {file_path} is not older than old_threshold ({old_threshold})")
+    if generic_enabled and not skip_folder and file_time < old_threshold:
+        _delete(file_path, dry_run, "old file")
 
 
 def delete_old_files(directory):
@@ -152,8 +159,12 @@ def delete_old_files(directory):
         logger.warning(f"Generic deletion disabled for {root}: RemoveEnable=1 but Remove_Time={remove_time} (must be > 0).")
 
     logger.debug(f"Thresholds => old: {old_threshold}, delete_old: {delete_old_threshold}, folder_skip: {folder_skip_threshold}, generic_enabled: {generic_enabled}")
-    exclude_dirs = config.get("Exclude_Directories", [])
+    # Normalize excludes once so the per-file check is a cheap segment comparison.
+    exclude_dirs = [_normalize(e) for e in config.get("Exclude_Directories", []) if e]
     skip_folder_enabled = int(config.get("SkipFolder", 0)) == 1
+    dry_run = int(config.get("DryRun", 0)) == 1
+    if dry_run:
+        logger.info(f"DRY-RUN mode enabled — no files will actually be deleted in {root}")
 
     # ---- Pass 1: collect every file together with its folder's skip flag ----
     tasks = []  # list of (file_path, skip_folder)
@@ -183,7 +194,7 @@ def delete_old_files(directory):
             futures = [
                 executor.submit(
                     process_file, fp, directory, old_threshold,
-                    delete_old_threshold, exclude_dirs, skip, generic_enabled
+                    delete_old_threshold, exclude_dirs, skip, generic_enabled, dry_run
                 )
                 for fp, skip in tasks
             ]
@@ -199,8 +210,11 @@ def delete_old_files(directory):
             continue
         try:
             if not os.listdir(dirpath):
-                os.rmdir(dirpath)
-                logger.info(f"Deleted empty subfolder: {dirpath}")
+                if dry_run:
+                    logger.info(f"[DRY-RUN] Would delete empty subfolder: {dirpath}")
+                else:
+                    os.rmdir(dirpath)
+                    logger.info(f"Deleted empty subfolder: {dirpath}")
         except OSError as e:
             logger.error(f"Error deleting empty subfolder: {dirpath} - {e}")
 
@@ -302,19 +316,22 @@ if __name__ == "__main__":
         schedule_expr = "0 0 * * *"
 
     logger.info("Initial main execution")
-    main()
+    try:
+        main()
 
-    # Seed with the startup minute so an initial run that coincides with a
-    # scheduled minute is not immediately repeated by the loop below.
-    last_run_minute = datetime.now().replace(second=0, microsecond=0)
-    while True:
-        now = datetime.now().replace(second=0, microsecond=0)
-        if now != last_run_minute:
-            try:
-                if cron_match(schedule_expr, now):
-                    last_run_minute = now
-                    logger.info(f"Schedule matched at {now:%Y-%m-%d %H:%M}. Executing main task...")
-                    main()
-            except ValueError as e:
-                logger.error(f"Schedule evaluation error: {e}")
-        time.sleep(20)
+        # Seed with the startup minute so an initial run that coincides with a
+        # scheduled minute is not immediately repeated by the loop below.
+        last_run_minute = datetime.now().replace(second=0, microsecond=0)
+        while True:
+            now = datetime.now().replace(second=0, microsecond=0)
+            if now != last_run_minute:
+                try:
+                    if cron_match(schedule_expr, now):
+                        last_run_minute = now
+                        logger.info(f"Schedule matched at {now:%Y-%m-%d %H:%M}. Executing main task...")
+                        main()
+                except ValueError as e:
+                    logger.error(f"Schedule evaluation error: {e}")
+            time.sleep(20)
+    except KeyboardInterrupt:
+        logger.info("Received interrupt signal (Ctrl+C). Shutting down gracefully.")
