@@ -78,7 +78,7 @@ def _delete(file_path, dry_run, reason):
         return True
     try:
         os.remove(file_path)
-        logger.info(f"Deleted {reason}: {file_path}")
+        logger.debug(f"Deleted {reason}: {file_path}")
         return True
     except OSError as e:
         logger.error(f"Error deleting {reason}: {file_path} - {e}")
