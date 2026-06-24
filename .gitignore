@@ -5,6 +5,12 @@ __pycache__/
 .venv/
 venv/
 
+# PyInstaller build artifacts
+build/
+dist/
+*.spec
+.build-venv/
+
 # Application runtime artifacts
 logs/
 File_Remove_config.json
