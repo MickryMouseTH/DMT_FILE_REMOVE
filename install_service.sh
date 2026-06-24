@@ -4,8 +4,10 @@
 # systemd service on Linux.
 #
 # What it does:
-#   1. Copies dist/DMT_FILE_REMOVE into an install dir (default /opt/dmt-file-remove)
-#      so the binary's config + logs live beside it (the program keys off sys.frozen).
+#   1. Copies the pre-built DMT_FILE_REMOVE binary into an install dir
+#      (default /home/dmt-file-remove) so the binary's config + logs live beside it
+#      (the program keys off sys.frozen). The binary is looked up beside this script
+#      first, then in ./dist/.
 #   2. Writes a systemd unit at /etc/systemd/system/<service>.service
 #   3. Enables it (start on boot) and starts it now.
 #
@@ -21,11 +23,20 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 SERVICE_NAME="${SERVICE_NAME:-dmt-file-remove}"
-INSTALL_DIR="${INSTALL_DIR:-/opt/dmt-file-remove}"
+INSTALL_DIR="${INSTALL_DIR:-/home/dmt-file-remove}"
 RUN_AS="${RUN_AS:-root}"
 APP_NAME="DMT_FILE_REMOVE"
-SRC_BIN="$SCRIPT_DIR/dist/$APP_NAME"
 UNIT_PATH="/etc/systemd/system/${SERVICE_NAME}.service"
+
+# Locate the pre-built binary: prefer one placed next to this script, fall back
+# to the PyInstaller default output dir (./dist/).
+SRC_BIN=""
+for candidate in "$SCRIPT_DIR/$APP_NAME" "$SCRIPT_DIR/dist/$APP_NAME"; do
+    if [[ -f "$candidate" ]]; then
+        SRC_BIN="$candidate"
+        break
+    fi
+done
 
 if [[ $EUID -ne 0 ]]; then
     echo "ERROR: must be run as root. Try: sudo $0" >&2
@@ -37,11 +48,14 @@ if ! command -v systemctl >/dev/null 2>&1; then
     exit 1
 fi
 
-if [[ ! -f "$SRC_BIN" ]]; then
-    echo "ERROR: built binary not found at $SRC_BIN" >&2
-    echo "       Build it first with: ./build.sh" >&2
+if [[ -z "$SRC_BIN" ]]; then
+    echo "ERROR: built binary '$APP_NAME' not found." >&2
+    echo "       Place it next to this script ($SCRIPT_DIR/$APP_NAME)" >&2
+    echo "       or build it first with: ./build.sh (produces dist/$APP_NAME)" >&2
     exit 1
 fi
+
+echo "==> Using binary: $SRC_BIN"
 
 echo "==> Installing binary to $INSTALL_DIR"
 install -d -m 0755 "$INSTALL_DIR"

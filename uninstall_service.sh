@@ -14,7 +14,7 @@
 set -euo pipefail
 
 SERVICE_NAME="${SERVICE_NAME:-dmt-file-remove}"
-INSTALL_DIR="${INSTALL_DIR:-/opt/dmt-file-remove}"
+INSTALL_DIR="${INSTALL_DIR:-/home/dmt-file-remove}"
 APP_NAME="DMT_FILE_REMOVE"
 UNIT_PATH="/etc/systemd/system/${SERVICE_NAME}.service"
 PURGE=0
